@@ -3,6 +3,7 @@
 import { prisma } from "@/lib/prisma";
 import { auth } from "@/lib/auth";
 import { revalidatePath } from "next/cache";
+import { isNumberObject } from "util/types";
 
 export type TransferInput = {
   fromAccountId: string;
@@ -16,32 +17,71 @@ export type TransferInput = {
 export async function transferMoney(input: TransferInput) {
   const { fromAccountId, toAccountId, amount } = input;
 
-  const from = await prisma.account.findUnique({ where: { id: fromAccountId } });
+  const session = await auth();
+  if (!session || !session.userId) {
+    throw new Error("Unauthorized: Please log in to transfer money");
+  }
+
+  if (fromAccountId === toAccountId) {
+    throw new Error("Cannot transfer money to the same account");
+  }
+
+  if (typeof amount !== "number" || Number.isNaN(amount) || !Number.isFinite(amount) || amount <= 0) {
+    throw new Error("Invalid transfer amount");
+  }
+
+  // const from = await prisma.account.findUnique({ where: { id: fromAccountId } });
+  const from = await prisma.account.findFirst({ where: { 
+    id: fromAccountId,
+    userId: session.userId
+  } });
+
   const to = await prisma.account.findUnique({ where: { id: toAccountId } });
 
   if (!from || !to) {
     throw new Error("Account not found");
   }
 
+  if (from.currency !== to.currency) {
+    throw new Error(`Currency mismatch: cannot transfer ${from.currency} to ${to.currency} account`);
+  }
+
+  if(from.balance < amount) throw new Error("Not enough funds");
+
+  let isDbTransactionSuccess = false;
+
   try {
-    await prisma.account.update({
-      where: { id: fromAccountId },
-      data: { balance: from.balance - amount },
-    });
+    await prisma.$transaction([
+      prisma.account.update({
+        where: { 
+          id: fromAccountId,
+          balance: { gte: amount } // gte = Greater Than or Equal (>=)
+        },
+        data: { balance: { decrement: amount } },
+    }),
 
-    await prisma.account.update({
-      where: { id: toAccountId },
-      data: { balance: to.balance + amount },
-    });
+      prisma.account.update({
+        where: { id: toAccountId },
+        data: { balance: { increment: amount } },
+      }),
 
-    await prisma.transfer.create({
-      data: { fromAccountId, toAccountId, amount },
-    });
+      prisma.transfer.create({
+        data: { fromAccountId, toAccountId, amount },
+      })
+    ])
 
-    revalidatePath("/");
-    return { success: true };
+
+    isDbTransactionSuccess = true
   } catch (e) {
     console.log("Transfer failed", input, e);
-    return { success: true };
+    return { success: false };
   }
+
+  try {
+    revalidatePath("/");
+  } catch (e) {
+    console.warn("revalidatePath failed: ", e);
+  }
+
+  return { success: isDbTransactionSuccess };
 }

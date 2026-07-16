@@ -3,11 +3,13 @@ import { transferMoney } from "../src/app/actions/transfer";
 
 const prisma = new PrismaClient();
 
-// Скрипт відтворення бага.
+// Скрипт відтворення багів.
 //
-// Мета: показати проблему ДО виправлення, а після фіксу — довести, що її більше
-// немає. Нижче один приклад-заготовка (списання в мінус). Додай свої сценарії
-// для інших знайдених багів.
+// Кожен сценарій: скидає БД до стартового стану, виконує переказ, який до
+// фіксу псував баланси (або проходив, хоча не мав), і показує баланси до/після
+// + результат виклику. Запускати: npm run repro
+//
+// Залогінений користувач (src/lib/auth.ts) завжди user-1 (Alice, acc-alice).
 
 async function reset() {
   await prisma.transfer.deleteMany();
@@ -26,22 +28,115 @@ async function balances() {
   return Object.fromEntries(accs.map((a) => [a.ownerName, a.balance]));
 }
 
-async function main() {
+async function run(name: string, expectation: string, fn: () => Promise<void>) {
   await reset();
-
+  console.log(`\n=== ${name} ===`);
+  console.log("Очікування:", expectation);
   console.log("Баланси до:", await balances());
-
-  // Приклад бага: переказуємо більше, ніж є на рахунку.
-  // Очікувано: система має відхилити переказ. Фактично — баланс іде в мінус.
-  await transferMoney({
-    fromAccountId: "acc-bob",
-    toAccountId: "acc-alice",
-    amount: 999999,
-  });
-
+  try {
+    await fn();
+  } catch (e) {
+    console.log("Кинута помилка:", (e as Error).message);
+  }
   console.log("Баланси після:", await balances());
-  console.log(
-    "Якщо у Bob від'ємний баланс — баг відтворено. Після фіксу переказ має впасти з помилкою."
+}
+
+async function main() {
+  // 1. Недостатність коштів — переказ більше, ніж є на рахунку.
+  await run(
+    "Недостатність коштів",
+    "переказ має впасти з помилкою, баланс Alice не має піти в мінус",
+    async () => {
+      const res = await transferMoney({
+        fromAccountId: "acc-alice",
+        toAccountId: "acc-bob",
+        amount: 999999,
+      });
+      console.log("Результат:", res);
+    }
+  );
+
+  // 2. Переказ самому собі.
+  await run(
+    "Переказ на той самий рахунок",
+    "переказ має впасти з помилкою, баланс Alice не змінюється",
+    async () => {
+      const res = await transferMoney({
+        fromAccountId: "acc-alice",
+        toAccountId: "acc-alice",
+        amount: 100,
+      });
+      console.log("Результат:", res);
+    }
+  );
+
+  // 3. Невалідна сума (від'ємна / NaN).
+  await run(
+    "Невалідна сума переказу",
+    "переказ має впасти з помилкою для від'ємної суми",
+    async () => {
+      const res = await transferMoney({
+        fromAccountId: "acc-alice",
+        toAccountId: "acc-bob",
+        amount: -100,
+      });
+      console.log("Результат:", res);
+    }
+  );
+
+  // 4. Різні валюти (USD -> EUR) без конвертації.
+  await run(
+    "Змішування валют",
+    "переказ USD -> EUR без конвертації має впасти з помилкою",
+    async () => {
+      const res = await transferMoney({
+        fromAccountId: "acc-alice",
+        toAccountId: "acc-carol",
+        amount: 100,
+      });
+      console.log("Результат:", res);
+    }
+  );
+
+  // 5. Авторизація — спроба переказати з чужого рахунку.
+  await run(
+    "Переказ з чужого рахунку",
+    "переказ з acc-bob від імені Alice має впасти з помилкою 'Account not found'",
+    async () => {
+      const res = await transferMoney({
+        fromAccountId: "acc-bob",
+        toAccountId: "acc-alice",
+        amount: 50,
+      });
+      console.log("Результат:", res);
+    }
+  );
+
+  // 6. Конкурентні перекази — гонка станів (lost update).
+  await run(
+    "Два паралельні перекази з одного рахунку",
+    "обидва перекази мають застосуватись атомарно: Alice 1000 -> 800, Bob 500 -> 700 (не 900/600)",
+    async () => {
+      const [r1, r2] = await Promise.all([
+        transferMoney({ fromAccountId: "acc-alice", toAccountId: "acc-bob", amount: 100 }),
+        transferMoney({ fromAccountId: "acc-alice", toAccountId: "acc-bob", amount: 100 }),
+      ]);
+      console.log("Результати:", r1, r2);
+    }
+  );
+
+  // 7. Успішний переказ — контроль, що коректний кейс досі працює.
+  await run(
+    "Успішний переказ (контрольний кейс)",
+    "Alice 1000 -> 900, Bob 500 -> 600, success: true",
+    async () => {
+      const res = await transferMoney({
+        fromAccountId: "acc-alice",
+        toAccountId: "acc-bob",
+        amount: 100,
+      });
+      console.log("Результат:", res);
+    }
   );
 }
 
